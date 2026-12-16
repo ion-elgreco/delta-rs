@@ -86,11 +86,11 @@ specifies. Under uniform encryption new columns are encrypted with the footer ke
 encrypted column removes it from `column_keys`, as the RFC requires; dropping the last one is
 refused, since an empty `column_keys` would mean uniform encryption.
 
-Passing `delta.encryption.*` properties to a write on an existing table is an error when they
-differ from the table's, since a write does not change the configuration of an existing table.
-Matching values pass, so a pipeline can resend the same configuration on every run, with
-column names as stored or as displayed. A different `kms_configuration` also passes, since
-it is not frozen, but is not applied either: change it with the table-property operations.
+The `configuration` of a write is only used when the write creates the table, as for every
+other table property. `delta.encryption.*` properties passed to a write on an existing table
+are ignored without an error: they neither encrypt a plaintext table nor change the
+configuration of an encrypted one. To change `kms_configuration`, use the table-property
+operations.
 
 ## Protocol
 
