@@ -76,6 +76,8 @@ encryption today, copy its data into a new table, or recreate it with create-or-
 
 A replace removes every data file in one commit, but the removed files stay in storage until
 `vacuum` runs, and the old log entries with their statistics until log cleanup.
+Replacing a table that is already encrypted is a commit to that table like any other, so it
+needs a build of delta-rs with encryption support.
 
 Adding columns to a table with `column_keys` leaves the new columns unencrypted, as the RFC
 specifies. Under uniform encryption new columns are encrypted with the footer key. Dropping an

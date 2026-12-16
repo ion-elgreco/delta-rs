@@ -157,8 +157,9 @@ impl RecordBatchWriter {
         table: &crate::table::BlindDeltaTable,
     ) -> Result<Self, DeltaTableError> {
         let metadata = table.metadata();
-        // `flush` uploads without a commit check, so refuse encryption before a sink opens.
-        crate::kernel::transaction::PROTOCOL.check_can_write_encrypted(table.protocol())?;
+        // `flush` uploads without a commit check, so refuse an unwritable protocol before a
+        // sink opens.
+        crate::kernel::transaction::PROTOCOL.can_write_to_new_protocol(table.protocol())?;
         let arrow_schema: ArrowSchema = (&metadata.parse_schema()?).try_into_arrow()?;
         let arrow_schema_ref = Arc::new(arrow_schema);
         let partition_columns = metadata.partition_columns().to_vec();
@@ -606,11 +607,11 @@ mod tests {
 
     use super::*;
 
-    /// The up-front check is for encryption only: other features this build cannot write
-    /// are left to the kernel transaction behind the commit.
+    /// A blind append refuses a protocol this build cannot write before any upload: writer
+    /// version 6 implies identity columns, which delta-rs does not support.
     #[tokio::test]
-    async fn test_for_blind_appends_refuses_only_encryption() {
-        use crate::kernel::transaction::PROTOCOL;
+    async fn test_for_blind_appends_needs_a_writable_protocol() {
+        use crate::kernel::transaction::TransactionError;
         use crate::table::BlindDeltaTable;
 
         let table = CreateBuilder::new()
@@ -622,8 +623,18 @@ mod tests {
         let blind = BlindDeltaTable::try_new_with_log_store(table.log_store())
             .await
             .unwrap();
-        assert!(PROTOCOL.can_write_to_protocol(blind.protocol()).is_err());
-        RecordBatchWriter::for_blind_appends(&blind).unwrap();
+        let Err(err) = RecordBatchWriter::for_blind_appends(&blind) else {
+            panic!("a writer version 6 table must be refused");
+        };
+        assert!(
+            matches!(
+                err,
+                DeltaTableError::Transaction {
+                    source: TransactionError::UnsupportedTableFeatures(_)
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
