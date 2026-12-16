@@ -99,8 +99,9 @@ def write_deltalake(
             If 'ignore', will not write anything if table already exists.
         name: User-provided identifier for this table.
         description: User-provided description for this table.
-        configuration: A map containing table properties for the metadata action.
-            Use [TableProperty][deltalake.TableProperty] for table property keys.
+        configuration: A map containing table properties for the metadata action, only used
+            when the table is created. Use [TableProperty][deltalake.TableProperty] for table
+            property keys.
         format_options: A map of Parquet format options stored on the metadata action, only used
             when the table is created, e.g. `contentDefinedChunking.enabled` to write data files
             with content-defined chunking.
