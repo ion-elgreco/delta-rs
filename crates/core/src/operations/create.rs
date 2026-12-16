@@ -451,35 +451,6 @@ impl std::future::IntoFuture for CreateBuilder {
                             .try_collect::<Vec<_>>()
                             .await?;
                         actions.extend(remove_actions);
-                        // Replace is the one way to change encryption, since every data
-                        // file is removed here; warn that the removed files and old log
-                        // statistics stay in storage until vacuum and log cleanup.
-                        let old_configuration = table.snapshot()?.metadata().configuration();
-                        let new_configuration = actions.iter().find_map(|action| match action {
-                            Action::Metadata(metadata) => Some(metadata.configuration()),
-                            _ => None,
-                        });
-                        if let Some(new_configuration) = new_configuration {
-                            // Already validated by `into_table_and_actions`.
-                            let new = EncryptionConfig::try_from_configuration(new_configuration)?;
-                            let changed =
-                                match EncryptionConfig::try_from_configuration(old_configuration) {
-                                    Ok(old) => {
-                                        EncryptionConfig::frozen_change(old.as_ref(), new.as_ref())
-                                            .is_some()
-                                    }
-                                    // Invalid before: replaced whatever the new one is.
-                                    Err(_) => true,
-                                };
-                            if changed {
-                                tracing::warn!(
-                                    "replacing a table with a different encryption \
-                                     configuration: the replaced data files stay in storage \
-                                     until vacuum, and the old log entries with their \
-                                     column statistics until log cleanup"
-                                );
-                            }
-                        }
                         Some(table.snapshot()?)
                     }
                 }
