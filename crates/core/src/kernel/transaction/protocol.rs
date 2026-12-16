@@ -566,13 +566,6 @@ fn check_encryption_change(
     if let Some(new) = &new {
         new.validate_columns(&schema, metadata.partition_columns(), column_mapping_mode)
             .map_err(invalid)?;
-        new.validate_stats_columns(
-            new_configuration,
-            &schema,
-            metadata.partition_columns(),
-            column_mapping_mode,
-        )
-        .map_err(invalid)?;
     }
     if creates_table {
         return Ok(());
