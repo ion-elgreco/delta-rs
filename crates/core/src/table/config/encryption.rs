@@ -397,17 +397,6 @@ impl EncryptionConfig {
         }
     }
 
-    /// [`changed_frozen_property`](Self::changed_frozen_property) for configurations that
-    /// may be absent: turning encryption on or off counts as changing `footer_key`, the
-    /// property that turns it on.
-    pub fn frozen_change(old: Option<&Self>, new: Option<&Self>) -> Option<&'static str> {
-        match (old, new) {
-            (None, None) => None,
-            (Some(old), Some(new)) => old.changed_frozen_property(new),
-            _ => Some(ENCRYPTION_FOOTER_KEY_PROP),
-        }
-    }
-
     /// Rewrite [`column_keys`](Self::column_keys) from display names to the physical names
     /// the RFC stores, for comparing a configuration a user resends against the stored one.
     /// Display names match case-insensitively, as at CREATE TABLE; a name that is already
