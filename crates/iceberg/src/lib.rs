@@ -5,10 +5,17 @@
 //! and the manifests, next to the Delta log in the `metadata` directory of the table. No data
 //! file is rewritten.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use bytes::Bytes;
-use deltalake_core::kernel::{DataType, LogicalFileView, StructType};
+use deltalake_core::kernel::{DataType, LogicalFileView, PrimitiveType, StructType};
 use deltalake_core::{DeltaTable, DeltaTableError};
 use futures::TryStreamExt;
+use iceberg_spec::spec::{
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestEncoderBuilder,
+    ManifestListEncoder, PartitionSpec, SchemaRef, Struct, TableMetadata, Transform,
+};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use percent_encoding::percent_decode_str;
@@ -16,10 +23,8 @@ use serde_json::{Value, json};
 use url::{Position, Url};
 use uuid::Uuid;
 
-use crate::manifest::{DataFile, ManifestWriter, PartitionField};
-use crate::value::{Bound, bound_bytes, partition_value, stat_value};
+use crate::value::{Bound, partition_value, stat_value};
 
-mod manifest;
 mod schema;
 mod value;
 
@@ -28,8 +33,9 @@ const VERSION_HINT: &str = "version-hint.text";
 const ENABLE_ICEBERG_COMPAT_V2: &str = "delta.enableIcebergCompatV2";
 const MAX_COLUMN_ID: &str = "delta.columnMapping.maxColumnId";
 const ICEBERG_COMPAT_VERSION_TAG: &str = "ICEBERG_COMPAT_VERSION";
-/// Iceberg gives the first partition field of a table this id.
-const FIRST_PARTITION_FIELD_ID: i32 = 1000;
+/// The last partition field id of a table without partition fields. Iceberg gives the first
+/// partition field the next id.
+const UNPARTITIONED_LAST_PARTITION_ID: i32 = 999;
 /// A manifest lists at most this many data files.
 const MANIFEST_FILES: usize = 20_000;
 
@@ -48,7 +54,7 @@ pub enum Error {
     ObjectStore(#[from] object_store::Error),
 
     #[error(transparent)]
-    Avro(#[from] apache_avro::Error),
+    Iceberg(#[from] iceberg_spec::Error),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -91,10 +97,10 @@ pub async fn write_metadata(table: &DeltaTable) -> Result<String> {
         return Ok(metadata_location);
     }
 
-    let schema = snapshot.schema();
-    let partition_fields = partition_fields(&schema, metadata.partition_columns())?;
-    let mut schema_json = schema::struct_json(&schema)?;
-    schema_json["schema-id"] = json!(0);
+    let delta_schema = snapshot.schema();
+    let schema = Arc::new(schema::schema(&delta_schema)?);
+    let (partition_spec, partition_columns) =
+        partition_spec(&delta_schema, &schema, metadata.partition_columns())?;
     let last_column_id = configuration
         .get(MAX_COLUMN_ID)
         .and_then(|id| id.parse::<i32>().ok())
@@ -103,42 +109,67 @@ pub async fn write_metadata(table: &DeltaTable) -> Result<String> {
         .unwrap_or_else(|_| Uuid::new_v5(&Uuid::NAMESPACE_OID, metadata.id().as_bytes()));
     let snapshot_id = sequence_number;
 
-    let writer = ManifestWriter::try_new(&schema_json, &partition_fields, snapshot_id)?;
     let mut manifests = Vec::new();
     let mut pending = Vec::new();
     let mut files = snapshot.snapshot().file_views(&*log_store, None);
     loop {
         let file = files.try_next().await?;
         if let Some(file) = &file {
-            pending.push(data_file(file, &location, &schema, &partition_fields)?);
+            pending.push(data_file(
+                file,
+                &location,
+                &delta_schema,
+                &partition_columns,
+            )?);
         }
         if pending.len() == MANIFEST_FILES || (file.is_none() && !pending.is_empty()) {
             let name = format!("{table_uuid}-{sequence_number}-m{}.avro", manifests.len());
-            let path = format!("{location}/{METADATA_DIR}/{name}");
-            let (bytes, manifest) = writer.manifest(&pending, path)?;
+            let mut manifest = ManifestEncoderBuilder::new(
+                Some(snapshot_id),
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .build_v2_data();
+            for file in pending.drain(..) {
+                manifest.add_file(file, sequence_number)?;
+            }
+            let (bytes, manifest) = manifest.encode(format!("{location}/{METADATA_DIR}/{name}"))?;
             store.put(&metadata_path(&name), bytes.into()).await?;
             manifests.push(manifest);
-            pending.clear();
         }
         if file.is_none() {
             break;
         }
     }
 
-    let manifest_list = format!("snap-{snapshot_id}-1-{table_uuid}.avro");
-    let bytes = manifest::manifest_list(&manifests, snapshot_id, sequence_number)?;
+    let total_files: u64 = manifests
+        .iter()
+        .filter_map(|manifest| manifest.added_files_count)
+        .map(u64::from)
+        .sum();
+    let total_rows: u64 = manifests
+        .iter()
+        .filter_map(|manifest| manifest.added_rows_count)
+        .sum();
+    let manifest_list_file = format!("snap-{snapshot_id}-1-{table_uuid}.avro");
+    let mut manifest_list = ManifestListEncoder::v2(snapshot_id, None, sequence_number);
+    manifest_list.add_manifests(manifests.into_iter())?;
     store
-        .put(&metadata_path(&manifest_list), bytes.into())
+        .put(
+            &metadata_path(&manifest_list_file),
+            manifest_list.finish()?.into(),
+        )
         .await?;
 
     let timestamp = snapshot
         .version_timestamp(snapshot.version())
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-    let total_files: i64 = manifests.iter().map(|manifest| manifest.files).sum();
-    let total_rows: i64 = manifests.iter().map(|manifest| manifest.rows).sum();
-    let last_partition_id = partition_fields
-        .last()
-        .map_or(FIRST_PARTITION_FIELD_ID - 1, |field| field.field_id);
+    let last_partition_id = partition_spec
+        .highest_field_id()
+        .unwrap_or(UNPARTITIONED_LAST_PARTITION_ID);
+    // The builder of the table metadata gives the fields of a new table fresh ids, and the data
+    // files carry the ids of the Delta schema. So the document is put together here, and parsed
+    // to have it checked.
     let table_metadata = json!({
         "format-version": 2,
         "table-uuid": table_uuid.to_string(),
@@ -147,12 +178,9 @@ pub async fn write_metadata(table: &DeltaTable) -> Result<String> {
         "last-updated-ms": timestamp,
         "last-column-id": last_column_id,
         "current-schema-id": 0,
-        "schemas": [schema_json],
+        "schemas": [schema],
         "default-spec-id": 0,
-        "partition-specs": [{
-            "spec-id": 0,
-            "fields": manifest::partition_spec_json(&partition_fields),
-        }],
+        "partition-specs": [partition_spec],
         "last-partition-id": last_partition_id,
         "default-sort-order-id": 0,
         "sort-orders": [{"order-id": 0, "fields": []}],
@@ -165,7 +193,7 @@ pub async fn write_metadata(table: &DeltaTable) -> Result<String> {
             "snapshot-id": snapshot_id,
             "sequence-number": sequence_number,
             "timestamp-ms": timestamp,
-            "manifest-list": format!("{location}/{METADATA_DIR}/{manifest_list}"),
+            "manifest-list": format!("{location}/{METADATA_DIR}/{manifest_list_file}"),
             "summary": {
                 "operation": "append",
                 "added-data-files": total_files.to_string(),
@@ -183,7 +211,10 @@ pub async fn write_metadata(table: &DeltaTable) -> Result<String> {
         "refs": {"main": {"snapshot-id": snapshot_id, "type": "branch"}},
     });
 
-    put_new(&*store, &metadata_file, table_metadata.to_string().into()).await?;
+    let table_metadata =
+        TableMetadata::from_file_bytes(table_metadata.to_string().as_bytes(), None)?;
+    let bytes = table_metadata.to_file_bytes()?;
+    put_new(&*store, &metadata_file, bytes.into()).await?;
     advance_version_hint(&*store, sequence_number).await?;
     Ok(metadata_location)
 }
@@ -235,25 +266,27 @@ async fn advance_version_hint(store: &dyn ObjectStore, version: i64) -> Result<(
     Ok(())
 }
 
-/// The identity partition fields for the partition columns of the Delta table.
-fn partition_fields(schema: &StructType, columns: &[String]) -> Result<Vec<PartitionField>> {
-    let partition_field = |(column, field_id): (&String, i32)| {
-        let field = schema.field(column).map(|field| (field, field.data_type()));
-        let Some((field, DataType::Primitive(primitive))) = field else {
+/// The identity partition spec for the partition columns of the Delta table, and for each of
+/// its fields the key and the type that its values have in the Delta log.
+fn partition_spec(
+    delta_schema: &StructType,
+    schema: &SchemaRef,
+    columns: &[String],
+) -> Result<(PartitionSpec, Vec<(String, PrimitiveType)>)> {
+    let mut spec = PartitionSpec::builder(schema.clone()).with_spec_id(0);
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns {
+        let field = delta_schema.field(column);
+        let Some((field, DataType::Primitive(primitive))) = field.map(|f| (f, f.data_type()))
+        else {
             return Err(Error::Unsupported(format!(
                 "partition column '{column}' is not a primitive column of the table"
             )));
         };
-        Ok(PartitionField {
-            name: column.clone(),
-            physical_name: schema::physical_name(field).into(),
-            source_id: schema::field_id(field)?,
-            field_id,
-            primitive: primitive.clone(),
-        })
-    };
-    let columns = columns.iter().zip(FIRST_PARTITION_FIELD_ID..);
-    columns.map(partition_field).collect()
+        spec = spec.add_partition_field(column, column, Transform::Identity)?;
+        values.push((schema::physical_name(field).to_string(), primitive.clone()));
+    }
+    Ok((spec.build()?, values))
 }
 
 /// The absolute location of a data file, whose path in the Delta log is relative to the table
@@ -270,7 +303,7 @@ fn data_file(
     file: &LogicalFileView,
     table_location: &str,
     schema: &StructType,
-    partition_fields: &[PartitionField],
+    partition_columns: &[(String, PrimitiveType)],
 ) -> Result<DataFile> {
     let path = file.path();
     let unsupported = |reason: &str| Error::Unsupported(format!("file '{path}' {reason}"));
@@ -289,48 +322,63 @@ fn data_file(
         .and_then(|stats| serde_json::from_str(&stats).ok())
         .unwrap_or_default();
     let record_count = stats["numRecords"]
-        .as_i64()
+        .as_u64()
         .ok_or_else(|| unsupported("has no numRecords in its statistics"))?;
+    let size = u64::try_from(file.size()).map_err(|_| unsupported("has a negative size"))?;
 
     let partition_values = file.partition_values_map();
-    let partition = partition_fields.iter().map(|field| {
-        let raw = partition_values.get(&field.physical_name);
-        partition_value(&field.primitive, raw.and_then(|raw| raw.as_deref()))
+    let partition = partition_columns.iter().map(|(name, primitive)| {
+        let raw = partition_values.get(name);
+        partition_value(primitive, raw.and_then(|raw| raw.as_deref()))
     });
-
-    let mut data_file = DataFile {
-        path: file_location(table_location, &path),
-        partition: partition.collect::<Result<_>>()?,
-        record_count,
-        size: file.size(),
-        ..Default::default()
-    };
     let stats = ["nullCount", "minValues", "maxValues"].map(|kind| &stats[kind]);
-    column_stats(schema, stats, &mut data_file);
-    Ok(data_file)
+    let mut column_stats = ColumnStats::default();
+    column_stats.collect(schema, stats);
+
+    DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path(file_location(table_location, &path))
+        .file_format(DataFileFormat::Parquet)
+        .partition(partition.collect::<Result<Struct>>()?)
+        .record_count(record_count)
+        .file_size_in_bytes(size)
+        .null_value_counts(column_stats.null_counts)
+        .lower_bounds(column_stats.lower_bounds)
+        .upper_bounds(column_stats.upper_bounds)
+        .build()
+        .map_err(|error| unsupported(&error.to_string()))
 }
 
-/// Collects the statistics of the primitive columns, which the Delta log nests like the schema
-/// and keys by physical name.
-fn column_stats(schema: &StructType, stats: [&Value; 3], file: &mut DataFile) {
-    let [null_counts, min_values, max_values] = stats;
-    for field in schema.fields() {
-        let name = schema::physical_name(field);
-        match (field.data_type(), schema::field_id(field)) {
-            (DataType::Primitive(primitive), Ok(id)) => {
-                let count = null_counts[name].as_i64().map(|count| (id, count));
-                file.null_counts.extend(count);
-                let bound = |values: &Value, bound| {
-                    let value = stat_value(primitive, &values[name], bound)?;
-                    Some((id, bound_bytes(&value)?))
-                };
-                file.lower_bounds.extend(bound(min_values, Bound::Lower));
-                file.upper_bounds.extend(bound(max_values, Bound::Upper));
+/// The statistics of the primitive columns of a file, by field id.
+#[derive(Debug, Default)]
+struct ColumnStats {
+    null_counts: HashMap<i32, u64>,
+    lower_bounds: HashMap<i32, Datum>,
+    upper_bounds: HashMap<i32, Datum>,
+}
+
+impl ColumnStats {
+    /// Collects the statistics of the columns of `schema`, which the Delta log nests like the
+    /// schema and keys by physical name.
+    fn collect(&mut self, schema: &StructType, stats: [&Value; 3]) {
+        let [null_counts, min_values, max_values] = stats;
+        for field in schema.fields() {
+            let name = schema::physical_name(field);
+            match (field.data_type(), schema::field_id(field)) {
+                (DataType::Primitive(primitive), Ok(id)) => {
+                    let count = null_counts[name].as_u64().map(|count| (id, count));
+                    self.null_counts.extend(count);
+                    let bound = |values: &Value, bound| {
+                        Some((id, stat_value(primitive, &values[name], bound)?))
+                    };
+                    self.lower_bounds.extend(bound(min_values, Bound::Lower));
+                    self.upper_bounds.extend(bound(max_values, Bound::Upper));
+                }
+                (DataType::Struct(fields), _) => {
+                    self.collect(fields, stats.map(|stats| &stats[name]))
+                }
+                _ => {}
             }
-            (DataType::Struct(fields), _) => {
-                column_stats(fields, stats.map(|stats| &stats[name]), file)
-            }
-            _ => {}
         }
     }
 }
@@ -380,14 +428,14 @@ mod tests {
         let min_values = json!({"col-1": 1, "col-2": {"col-3": "a"}});
         let max_values = json!({"col-1": 9});
 
-        let mut file = DataFile::default();
-        column_stats(&schema, [&null_counts, &min_values, &max_values], &mut file);
+        let mut stats = ColumnStats::default();
+        stats.collect(&schema, [&null_counts, &min_values, &max_values]);
 
-        assert_eq!(file.null_counts, [(1, 0), (3, 2)]);
+        assert_eq!(stats.null_counts, HashMap::from([(1, 0), (3, 2)]));
         assert_eq!(
-            file.lower_bounds,
-            [(1, 1_i64.to_le_bytes().to_vec()), (3, b"a".to_vec())]
+            stats.lower_bounds,
+            HashMap::from([(1, Datum::long(1)), (3, Datum::string("a"))])
         );
-        assert_eq!(file.upper_bounds, [(1, 9_i64.to_le_bytes().to_vec())]);
+        assert_eq!(stats.upper_bounds, HashMap::from([(1, Datum::long(9))]));
     }
 }

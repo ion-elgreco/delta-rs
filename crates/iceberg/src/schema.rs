@@ -1,10 +1,15 @@
 //! The Iceberg schema of a Delta table
 
+use std::sync::Arc;
+
 use delta_kernel::table_features::ColumnMappingMode;
 use deltalake_core::kernel::{
-    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType as DeltaPrimitiveType, StructField,
+    StructType as DeltaStructType,
 };
-use serde_json::{Value, json};
+use iceberg_spec::spec::{
+    ListType, MapType, NestedField, NestedFieldRef, PrimitiveType, Schema, StructType, Type,
+};
 
 use crate::{Error, Result};
 
@@ -38,83 +43,87 @@ fn nested_id(field: &StructField, path: &str) -> Result<i32> {
     })
 }
 
-/// The name of the Iceberg type that holds the values of a Delta primitive type.
-fn type_name(primitive: &PrimitiveType) -> Option<String> {
+/// The Iceberg type that holds the values of a Delta primitive type.
+fn primitive_type(primitive: &DeltaPrimitiveType) -> Option<PrimitiveType> {
     Some(match primitive {
-        PrimitiveType::Boolean => "boolean".into(),
-        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Integer => "int".into(),
-        PrimitiveType::Long => "long".into(),
-        PrimitiveType::Float => "float".into(),
-        PrimitiveType::Double => "double".into(),
-        PrimitiveType::Date => "date".into(),
-        PrimitiveType::Timestamp => "timestamptz".into(),
-        PrimitiveType::TimestampNtz => "timestamp".into(),
-        PrimitiveType::String => "string".into(),
-        PrimitiveType::Binary => "binary".into(),
-        PrimitiveType::Decimal(decimal) => {
-            format!("decimal({}, {})", decimal.precision(), decimal.scale())
+        DeltaPrimitiveType::Boolean => PrimitiveType::Boolean,
+        DeltaPrimitiveType::Byte | DeltaPrimitiveType::Short | DeltaPrimitiveType::Integer => {
+            PrimitiveType::Int
         }
+        DeltaPrimitiveType::Long => PrimitiveType::Long,
+        DeltaPrimitiveType::Float => PrimitiveType::Float,
+        DeltaPrimitiveType::Double => PrimitiveType::Double,
+        DeltaPrimitiveType::Date => PrimitiveType::Date,
+        DeltaPrimitiveType::Timestamp => PrimitiveType::Timestamptz,
+        DeltaPrimitiveType::TimestampNtz => PrimitiveType::Timestamp,
+        DeltaPrimitiveType::String => PrimitiveType::String,
+        DeltaPrimitiveType::Binary => PrimitiveType::Binary,
+        DeltaPrimitiveType::Decimal(decimal) => PrimitiveType::Decimal {
+            precision: decimal.precision().into(),
+            scale: decimal.scale().into(),
+        },
         _ => return None,
     })
 }
 
-/// The Iceberg struct type for the schema of a column-mapped Delta table, in the JSON form of
-/// the table metadata.
-pub(crate) fn struct_json(schema: &StructType) -> Result<Value> {
-    let fields = schema
-        .fields()
-        .map(|field| {
-            Ok(json!({
-                "id": field_id(field)?,
-                "name": field.name(),
-                "required": !field.is_nullable(),
-                "type": type_json(field.data_type(), field, physical_name(field))?,
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"type": "struct", "fields": fields}))
+/// The Iceberg schema for the schema of a column-mapped Delta table, with the ids of the Delta
+/// schema.
+pub(crate) fn schema(schema: &DeltaStructType) -> Result<Schema> {
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(fields(schema)?);
+    Ok(schema.build()?)
+}
+
+fn fields(schema: &DeltaStructType) -> Result<Vec<NestedFieldRef>> {
+    let field = |field: &StructField| {
+        let field_type = iceberg_type(field.data_type(), field, physical_name(field))?;
+        let (id, required) = (field_id(field)?, !field.is_nullable());
+        Ok(Arc::new(NestedField::new(
+            id,
+            field.name(),
+            field_type,
+            required,
+        )))
+    };
+    schema.fields().map(field).collect()
 }
 
 /// The Iceberg type for a type at `path` below `field`.
-fn type_json(data_type: &DataType, field: &StructField, path: &str) -> Result<Value> {
-    let nested = |slot: &str, data_type: &DataType| -> Result<(i32, Value)> {
+fn iceberg_type(data_type: &DataType, field: &StructField, path: &str) -> Result<Type> {
+    let nested = |slot: &str, data_type: &DataType| -> Result<(i32, Type)> {
         let path = format!("{path}.{slot}");
         Ok((
             nested_id(field, &path)?,
-            type_json(data_type, field, &path)?,
+            iceberg_type(data_type, field, &path)?,
         ))
     };
     Ok(match data_type {
-        DataType::Struct(fields) => struct_json(fields)?,
+        DataType::Struct(struct_type) => StructType::new(fields(struct_type)?).into(),
         DataType::Array(array) => {
-            let (element_id, element) = nested("element", array.element_type())?;
-            json!({
-                "type": "list",
-                "element-id": element_id,
-                "element-required": !array.contains_null(),
-                "element": element,
-            })
+            let (id, element) = nested("element", array.element_type())?;
+            let element = NestedField::list_element(id, element, !array.contains_null());
+            ListType::new(element.into()).into()
         }
         DataType::Map(map) => {
             let (key_id, key) = nested("key", map.key_type())?;
             let (value_id, value) = nested("value", map.value_type())?;
-            json!({
-                "type": "map",
-                "key-id": key_id,
-                "key": key,
-                "value-id": value_id,
-                "value-required": !map.value_contains_null(),
-                "value": value,
-            })
-        }
-        DataType::Primitive(primitive) if type_name(primitive).is_some() => {
-            json!(type_name(primitive))
+            let key = NestedField::map_key_element(key_id, key);
+            let value = NestedField::map_value_element(value_id, value, !map.value_contains_null());
+            MapType::new(key.into(), value.into()).into()
         }
         _ => {
-            return Err(Error::Unsupported(format!(
-                "column '{}' has type {data_type}, which Iceberg format version 2 does not have",
-                field.name()
-            )));
+            let primitive = match data_type {
+                DataType::Primitive(primitive) => primitive_type(primitive),
+                _ => None,
+            };
+            let unsupported = || {
+                let name = field.name();
+                Error::Unsupported(format!(
+                    "column '{name}' has type {data_type}, which Iceberg format version 2 does not have"
+                ))
+            };
+            primitive.ok_or_else(unsupported)?.into()
         }
     })
 }
@@ -122,6 +131,8 @@ fn type_json(data_type: &DataType, field: &StructField, path: &str) -> Result<Va
 /// Delta schemas for tests, with the column mapping metadata of their fields.
 #[cfg(test)]
 pub(crate) mod test_utils {
+    use serde_json::{Value, json};
+
     use super::*;
 
     /// A nullable field with id `id` and physical name `col-<id>`.
@@ -137,18 +148,20 @@ pub(crate) mod test_utils {
         json!({"type": "struct", "fields": fields})
     }
 
-    pub(crate) fn schema(fields: Value) -> StructType {
+    pub(crate) fn schema(fields: Value) -> DeltaStructType {
         serde_json::from_value(struct_type(fields)).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_utils::*;
+    use serde_json::json;
+
+    use super::test_utils::{field, struct_type};
     use super::*;
 
     #[test]
-    fn test_schema_keeps_the_delta_ids() -> Result<()> {
+    fn test_schema_keeps_the_delta_ids() -> Result<(), Box<dyn std::error::Error>> {
         let points = json!({"type": "array", "elementType": "double", "containsNull": false});
         let attrs = json!({
             "type": "map", "keyType": "string", "valueContainsNull": true,
@@ -156,7 +169,7 @@ mod tests {
         });
         let mut id = field("id", json!("short"), 1, json!({}));
         id["nullable"] = json!(false);
-        let schema = schema(json!([
+        let delta_schema = test_utils::schema(json!([
             id,
             field(
                 "attrs",
@@ -178,8 +191,8 @@ mod tests {
         ]));
 
         assert_eq!(
-            struct_json(&schema)?,
-            json!({"type": "struct", "fields": [
+            serde_json::to_value(schema(&delta_schema)?)?,
+            json!({"type": "struct", "schema-id": 0, "fields": [
                 {"id": 1, "name": "id", "required": true, "type": "int"},
                 {"id": 2, "name": "attrs", "required": false, "type": {
                     "type": "map", "key-id": 5, "key": "string",
@@ -217,7 +230,7 @@ mod tests {
                 "column 'nothing' has type void, which Iceberg format version 2 does not have",
             ),
         ] {
-            let error = struct_json(&schema(json!([field])));
+            let error = schema(&test_utils::schema(json!([field])));
             assert!(
                 matches!(&error, Err(Error::Unsupported(found)) if found == message),
                 "{error:?}"

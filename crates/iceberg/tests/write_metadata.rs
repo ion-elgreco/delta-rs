@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use apache_avro::Reader;
 use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 use deltalake_core::kernel::{ArrayType, DataType, MapType, StructField};
 use deltalake_core::{DeltaTable, DeltaTableBuilder, DeltaTableError};
 use deltalake_iceberg::{Error, write_metadata};
+use iceberg_spec::spec::{
+    Datum, FormatVersion, Literal, Manifest, ManifestFile, ManifestList, Struct,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -67,20 +69,11 @@ fn read_json(location: &str) -> TestResult<Value> {
     Ok(serde_json::from_slice(&std::fs::read(local(location))?)?)
 }
 
-/// The records of an Avro file in their JSON form.
-fn read_avro(location: &str) -> TestResult<Vec<Value>> {
+/// The manifests that the manifest list at a location holds.
+fn read_manifest_list(location: &str) -> TestResult<Vec<ManifestFile>> {
     let bytes = std::fs::read(local(location))?;
-    Reader::new(&bytes[..])?
-        .map(|record| Ok(Value::try_from(record?)?))
-        .collect()
-}
-
-/// A value of a map with integer keys, which a manifest holds as key and value records.
-fn map_value(map: &Value, key: i64) -> Option<&Value> {
-    map.as_array()?
-        .iter()
-        .find(|entry| entry["key"] == key)
-        .map(|entry| &entry["value"])
+    let list = ManifestList::parse_with_version(&bytes, FormatVersion::V2)?;
+    Ok(list.entries().to_vec())
 }
 
 /// The Iceberg metadata leads to every file of the Delta version, under the column ids that
@@ -155,47 +148,42 @@ async fn write_metadata_of_a_table_version() -> TestResult {
     assert_eq!(snapshot["summary"]["total-records"], "4");
     assert_eq!(snapshot["summary"]["total-data-files"], "2");
 
-    let manifests = read_avro(snapshot["manifest-list"].as_str().unwrap())?;
+    let manifests = read_manifest_list(snapshot["manifest-list"].as_str().unwrap())?;
     let [manifest] = &manifests[..] else {
         panic!("{manifests:?}");
     };
-    assert_eq!(manifest["added_files_count"], 2);
-    assert_eq!(manifest["added_rows_count"], 4);
-    assert_eq!(manifest["partitions"][0]["lower_bound"], json!([97]));
-    assert_eq!(manifest["partitions"][0]["upper_bound"], json!([98]));
-    let manifest_path = manifest["manifest_path"].as_str().unwrap();
-    assert_eq!(
-        manifest["manifest_length"],
-        std::fs::metadata(local(manifest_path))?.len()
-    );
+    assert_eq!(manifest.sequence_number, 3);
+    assert_eq!(manifest.added_files_count, Some(2));
+    assert_eq!(manifest.added_rows_count, Some(4));
+    let part = &manifest.partitions.as_ref().unwrap()[0];
+    assert_eq!(part.lower_bound.as_deref(), Some(&b"a".to_vec()));
+    assert_eq!(part.upper_bound.as_deref(), Some(&b"b".to_vec()));
+    let manifest_bytes = std::fs::read(local(&manifest.manifest_path))?;
+    assert_eq!(manifest.manifest_length, manifest_bytes.len() as i64);
 
-    let mut entries = read_avro(manifest_path)?;
-    entries.sort_by_key(|entry| entry["data_file"]["record_count"].as_i64());
+    let manifest = Manifest::parse_avro(&manifest_bytes)?;
+    let mut entries = manifest.entries().to_vec();
+    entries.sort_by_key(|entry| entry.data_file().record_count());
     let [second, first] = &entries[..] else {
         panic!("{entries:?}");
     };
-    let id = fields["id"]["id"].as_i64().unwrap();
+    let id = fields["id"]["id"].as_i64().unwrap() as i32;
     for (entry, part, rows, nulls, min, max) in
         [(first, "a", 3, 1, 1_i32, 3_i32), (second, "b", 1, 0, 7, 7)]
     {
-        assert_eq!(entry["snapshot_id"], snapshot["snapshot-id"]);
-        let file = &entry["data_file"];
-        let path = local(file["file_path"].as_str().unwrap());
-        assert_eq!(file["file_size_in_bytes"], std::fs::metadata(path)?.len());
-        assert_eq!(file["partition"], json!({"part": part}));
-        assert_eq!(file["record_count"], rows);
+        assert_eq!(entry.snapshot_id(), snapshot["snapshot-id"].as_i64());
+        assert_eq!(entry.sequence_number(), Some(3));
+        let file = entry.data_file();
+        let path = local(file.file_path());
+        assert_eq!(file.file_size_in_bytes(), std::fs::metadata(path)?.len());
         assert_eq!(
-            map_value(&file["null_value_counts"], id),
-            Some(&json!(nulls))
+            file.partition(),
+            &Struct::from_iter([Some(Literal::string(part))])
         );
-        assert_eq!(
-            map_value(&file["lower_bounds"], id),
-            Some(&json!(min.to_le_bytes()))
-        );
-        assert_eq!(
-            map_value(&file["upper_bounds"], id),
-            Some(&json!(max.to_le_bytes()))
-        );
+        assert_eq!(file.record_count(), rows);
+        assert_eq!(file.null_value_counts().get(&id), Some(&nulls));
+        assert_eq!(file.lower_bounds().get(&id), Some(&Datum::int(min)));
+        assert_eq!(file.upper_bounds().get(&id), Some(&Datum::int(max)));
     }
 
     // The metadata of a version is written once
@@ -228,7 +216,7 @@ async fn write_metadata_of_an_empty_table() -> TestResult {
 
     let snapshot = &metadata["snapshots"][0];
     assert_eq!(snapshot["summary"]["total-records"], "0");
-    assert!(read_avro(snapshot["manifest-list"].as_str().unwrap())?.is_empty());
+    assert!(read_manifest_list(snapshot["manifest-list"].as_str().unwrap())?.is_empty());
     Ok(())
 }
 

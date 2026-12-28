@@ -13,11 +13,11 @@ rust-version.workspace = true
 
 [dependencies]
 deltalake-core = { version = "2.0", path = "../core", default-features = false }
-apache-avro = { version = "0.23", default-features = false }
 bytes = { workspace = true }
 chrono = { workspace = true }
 delta_kernel = { workspace = true }
 futures = { workspace = true }
+iceberg-spec = { git = "https://github.com/ion-elgreco/iceberg-rust", rev = "c19dca8dd639e9e9c472b2539f0dc88232f99d20" }
 object_store = { workspace = true }
 percent-encoding = "2"
 serde_json = { workspace = true }
