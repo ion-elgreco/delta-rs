@@ -34,6 +34,8 @@ pub enum TableFeatures {
     DomainMetadata,
     /// Iceberg compatibility support
     IcebergCompatV1,
+    /// Iceberg compatibility support, version 2
+    IcebergCompatV2,
     /// Variant type support
     VariantType,
     /// Preview variant type support
@@ -60,6 +62,7 @@ impl From<TableFeatures> for KernelTableFeatures {
             TableFeatures::RowTracking => KernelTableFeatures::RowTracking,
             TableFeatures::DomainMetadata => KernelTableFeatures::DomainMetadata,
             TableFeatures::IcebergCompatV1 => KernelTableFeatures::IcebergCompatV1,
+            TableFeatures::IcebergCompatV2 => KernelTableFeatures::IcebergCompatV2,
             TableFeatures::VariantType => KernelTableFeatures::VariantType,
             TableFeatures::VariantTypePreview => KernelTableFeatures::VariantTypePreview,
         }

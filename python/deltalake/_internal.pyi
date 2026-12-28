@@ -60,6 +60,8 @@ class TableFeatures(Enum):
     DomainMetadata = "DomainMetadata"
     # Iceberg compatibility support
     IcebergCompatV1 = "IcebergCompatV1"
+    # Iceberg compatibility support, version 2
+    IcebergCompatV2 = "IcebergCompatV2"
     # Variant type support
     VariantType = "VariantType"
     # Preview variant type support
