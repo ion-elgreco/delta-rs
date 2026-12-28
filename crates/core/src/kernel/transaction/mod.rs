@@ -114,6 +114,7 @@ pub use self::protocol::INSTANCE as PROTOCOL;
 #[cfg(test)]
 pub(crate) mod application;
 mod conflict_checker;
+pub(crate) mod iceberg_compat;
 mod protocol;
 #[cfg(feature = "datafusion")]
 mod state;
@@ -214,6 +215,16 @@ pub enum TransactionError {
     /// Error returned when table features are required but not specified
     #[error("Table features must be specified, please specify: {0:?}")]
     TableFeaturesRequired(TableFeature),
+
+    /// Error returned when a commit breaks a writer requirement of the Iceberg compatibility
+    /// version that the table has enabled
+    #[error("The table has {feature} enabled: {message}")]
+    IcebergCompat {
+        /// The table feature of the enabled version
+        feature: TableFeature,
+        /// The requirement that is broken
+        message: String,
+    },
 
     /// The transaction failed to commit due to an error in an implementation-specific layer.
     /// Currently used by DynamoDb-backed S3 log store when database operations fail.
@@ -791,6 +802,7 @@ impl<'a> PreCommit<'a> {
             if let Some(table_reference) = this.table_data {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
+            iceberg_compat::check_commit(this.table_data, &this.data.actions)?;
 
             let log_entry = this.data.get_bytes()?;
 

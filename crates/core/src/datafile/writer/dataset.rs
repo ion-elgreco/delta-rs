@@ -78,8 +78,12 @@ impl WriterConfig {
         self
     }
 
-    /// Schema of files written to disk
+    /// Schema of files written to disk. The partition columns are left out, unless the table
+    /// has Iceberg compatibility enabled.
     pub fn file_schema(&self) -> ArrowSchemaRef {
+        if self.writer_properties.keeps_partition_columns() {
+            return self.table_schema.clone();
+        }
         arrow_schema_without_partitions(&self.table_schema, &self.partition_columns)
     }
 }
@@ -188,15 +192,19 @@ impl DeltaWriter {
 
     /// Write a batch to the partition induced by `partition_values`. The batch must
     /// be pre-partitioned (all rows in one partition) but still include the
-    /// partition columns; they are stripped before encoding.
+    /// partition columns; they are stripped before encoding, unless the table has
+    /// Iceberg compatibility enabled.
     pub async fn write_partition(
         &mut self,
         record_batch: RecordBatch,
         partition_values: &IndexMap<String, Scalar>,
     ) -> DeltaResult<()> {
         let key = Path::parse(partition_values.hive_partition_path())?;
-        let record_batch =
-            record_batch_without_partitions(&record_batch, &self.config.partition_columns)?;
+        let record_batch = if self.config.writer_properties.keeps_partition_columns() {
+            record_batch
+        } else {
+            record_batch_without_partitions(&record_batch, &self.config.partition_columns)?
+        };
         self.write_keyed(key, &record_batch, || partition_values.clone())
             .await
     }

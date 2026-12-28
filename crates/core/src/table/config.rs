@@ -75,6 +75,10 @@ pub enum TableProperty {
     /// true to enable deletion vectors and predictive I/O for updates.
     EnableDeletionVectors,
 
+    /// true to keep the table readable as an Iceberg table, version 2 of the requirements.
+    /// Needs column mapping, and deletion vectors must not be enabled.
+    EnableIcebergCompatV2,
+
     /// The degree to which a transaction must be isolated from modifications made by concurrent transactions.
     ///
     /// Valid values are `Serializable` and `WriteSerializable`.
@@ -140,6 +144,7 @@ impl AsRef<str> for TableProperty {
             Self::DeletedFileRetentionDuration => "delta.deletedFileRetentionDuration",
             Self::EnableChangeDataFeed => "delta.enableChangeDataFeed",
             Self::EnableDeletionVectors => "delta.enableDeletionVectors",
+            Self::EnableIcebergCompatV2 => "delta.enableIcebergCompatV2",
             Self::IsolationLevel => "delta.isolationLevel",
             Self::LogRetentionDuration => "delta.logRetentionDuration",
             Self::EnableExpiredLogCleanup => "delta.enableExpiredLogCleanup",
@@ -176,6 +181,7 @@ impl FromStr for TableProperty {
             }
             "delta.enableChangeDataFeed" => Ok(Self::EnableChangeDataFeed),
             "delta.enableDeletionVectors" => Ok(Self::EnableDeletionVectors),
+            "delta.enableIcebergCompatV2" => Ok(Self::EnableIcebergCompatV2),
             "delta.isolationLevel" => Ok(Self::IsolationLevel),
             "delta.logRetentionDuration" | "logRetentionDuration" => Ok(Self::LogRetentionDuration),
             "delta.enableExpiredLogCleanup" | "enableExpiredLogCleanup" => {

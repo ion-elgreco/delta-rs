@@ -6,14 +6,12 @@ use futures::future::BoxFuture;
 use itertools::Itertools;
 use std::sync::Arc;
 
-use crate::kernel::schema::column_mapping::{
-    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
-};
+use crate::kernel::schema::column_mapping::with_column_mapped_schema;
 use crate::kernel::schema::merge_delta_struct;
-use crate::kernel::transaction::CommitProperties;
+use crate::kernel::transaction::{CommitProperties, iceberg_compat};
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef, StructField,
-    StructTypeExt, resolve_snapshot,
+    Action, EagerSnapshot, ProtocolExt as _, SnapshotMetadataRef, StructField, StructTypeExt,
+    resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -73,23 +71,7 @@ fn plan_add_column_actions(
     }
 
     let table_schema = snapshot.table_configuration.logical_schema();
-    let mut new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
-
-    // Existing fields keep their column id and physical name, only the added fields get new ones.
-    let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
-    if column_mapping_mode != ColumnMappingMode::None {
-        let (schema, max_id) = assign_missing_column_mapping(
-            &new_table_schema,
-            snapshot
-                .table_configuration
-                .table_properties()
-                .column_mapping_max_column_id,
-            column_mapping_mode,
-        )?;
-        new_table_schema = schema;
-        metadata = metadata
-            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
-    }
+    let new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
 
     let current_protocol = snapshot.protocol;
     let new_protocol = current_protocol
@@ -101,7 +83,14 @@ fn plan_add_column_actions(
         fields: fields.into_iter().collect_vec(),
     };
 
-    metadata = metadata.with_schema(Arc::new(new_table_schema))?;
+    // Existing fields keep their column id and physical name, only the added fields get new ones.
+    let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
+    metadata = if column_mapping_mode == ColumnMappingMode::None {
+        metadata.with_schema(Arc::new(new_table_schema))?
+    } else {
+        let nested_ids = iceberg_compat::enabled(metadata.configuration()).is_some();
+        with_column_mapped_schema(metadata, &new_table_schema, column_mapping_mode, nested_ids)?
+    };
 
     let mut actions = vec![metadata.into()];
 

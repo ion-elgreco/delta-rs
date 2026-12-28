@@ -53,7 +53,9 @@ use crate::delta_datafusion::{
     create_session_state_with_spill_config, resolve_session_state, update_datafusion_session,
 };
 use crate::errors::{DeltaResult, DeltaTableError};
-use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
+use crate::kernel::transaction::{
+    CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL, iceberg_compat,
+};
 use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
 use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
 use crate::logstore::with_operation;
@@ -1182,10 +1184,13 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     };
     // Write the types the rewrite scan produces (e.g. view types), so batches need no cast
     let scan_config = DeltaScanConfig::new_from_session(&session);
-    let file_schema = arrow_schema_without_partitions(
-        &scan_config.table_schema(snapshot.table_configuration())?,
-        partitions_keys,
-    );
+    let table_schema = scan_config.table_schema(snapshot.table_configuration())?;
+    // Iceberg compatibility keeps the partition columns in the data files
+    let file_schema = if iceberg_compat::enabled(snapshot.metadata().configuration()).is_some() {
+        table_schema
+    } else {
+        arrow_schema_without_partitions(&table_schema, partitions_keys)
+    };
 
     Ok(MergePlan {
         operations,

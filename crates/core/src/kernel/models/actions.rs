@@ -481,6 +481,9 @@ impl ProtocolInner {
                     "delta.enableRowTracking" if parse_bool(value) => {
                         Some(TableFeature::RowTracking)
                     }
+                    "delta.enableIcebergCompatV2" if parse_bool(value) => {
+                        Some(TableFeature::IcebergCompatV2)
+                    }
                     "delta.checkpointPolicy" if value == "v2" => Some(TableFeature::V2Checkpoint),
                     _ => None,
                 })
@@ -700,6 +703,23 @@ impl ProtocolInner {
             }
         }
 
+        if let Some(enable) = parsed_properties.get(&TableProperty::EnableIcebergCompatV2) {
+            match enable.to_ascii_lowercase().parse::<bool>() {
+                Ok(true) => {
+                    self.upgrade_to_writer_features();
+                    self.writer_features
+                        .get_or_insert_with(HashSet::new)
+                        .insert(TableFeature::IcebergCompatV2);
+                }
+                Ok(false) => {}
+                _ => {
+                    return Err(Error::Generic(format!(
+                        "delta.enableIcebergCompatV2 = '{enable}' is invalid, valid values are ['true', 'false']"
+                    )));
+                }
+            }
+        }
+
         // If the minWriterVersion has been set to 7 then there are additional writer features
         // which must be applied
         if self.min_writer_version >= 7
@@ -815,6 +835,8 @@ pub enum TableFeatures {
     DomainMetadata,
     /// Iceberg compatibility support
     IcebergCompatV1,
+    /// Iceberg compatibility support, version 2
+    IcebergCompatV2,
     /// Variant type support
     VariantType,
     /// Preview variant type support
@@ -845,6 +867,7 @@ impl FromStr for TableFeatures {
             "rowTracking" => Ok(TableFeatures::RowTracking),
             "domainMetadata" => Ok(TableFeatures::DomainMetadata),
             "icebergCompatV1" => Ok(TableFeatures::IcebergCompatV1),
+            "icebergCompatV2" => Ok(TableFeatures::IcebergCompatV2),
             "variantType" => Ok(TableFeatures::VariantType),
             "variantType-preview" => Ok(TableFeatures::VariantTypePreview),
             "variantShredding-preview" => Ok(TableFeatures::VariantShreddingPreview),
@@ -872,6 +895,7 @@ impl AsRef<str> for TableFeatures {
             TableFeatures::RowTracking => "rowTracking",
             TableFeatures::DomainMetadata => "domainMetadata",
             TableFeatures::IcebergCompatV1 => "icebergCompatV1",
+            TableFeatures::IcebergCompatV2 => "icebergCompatV2",
             TableFeatures::VariantType => "variantType",
             TableFeatures::VariantTypePreview => "variantType-preview",
             TableFeatures::VariantShreddingPreview => "variantShredding-preview",

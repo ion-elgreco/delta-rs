@@ -12,6 +12,7 @@
 //! [`ReaderProperties`] is the read-side counterpart: it builds DataFusion's
 //! [`TableParquetOptions`](datafusion::config::TableParquetOptions) for Delta scans.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
@@ -27,6 +28,7 @@ use parquet::schema::types::ColumnPath;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::arrow::engine_ext::stats_table_properties;
+use crate::kernel::transaction::iceberg_compat::{self, IcebergCompatVersion};
 use crate::parquet_utils::{ContentDefinedChunking, default_writer_properties};
 use crate::table::config::{DEFAULT_NUM_INDEX_COLS, TablePropertiesExt as _};
 
@@ -196,6 +198,10 @@ pub struct DeltaWriterProperties {
     pub(crate) stats: Option<WriterStatsConfig>,
     /// Per-file adjustments to the parquet properties, applied in order.
     pub(crate) layers: Vec<Arc<dyn WriterPropertiesLayer>>,
+    /// The Iceberg compatibility version that the table has enabled, if any. The data files
+    /// then keep the partition columns and the add actions carry the `ICEBERG_COMPAT_VERSION`
+    /// tag.
+    pub(crate) iceberg_compat: Option<IcebergCompatVersion>,
 }
 
 impl DeltaWriterProperties {
@@ -228,6 +234,7 @@ impl DeltaWriterProperties {
             } else {
                 overrides.layers
             },
+            iceberg_compat: overrides.iceberg_compat.or(self.iceberg_compat),
         }
     }
 
@@ -293,10 +300,15 @@ impl DeltaWriterProperties {
 
     /// Add the parquet settings the table's `Metadata.format.options` configure, such as
     /// content-defined chunking, as a layer after the ones already set, so every file gets
-    /// them whatever parquet properties the caller passed. Call it once per write.
+    /// them what ever parquet properties the caller passed. Also turns on the file layout of
+    /// Iceberg compatibility when the table has it enabled. Call it once per write.
     // Only the DataFusion write paths call this.
     #[cfg_attr(not(feature = "datafusion"), allow(dead_code))]
-    pub(crate) fn apply_table_format(self, table_config: &TableConfiguration) -> DeltaResult<Self> {
+    pub(crate) fn apply_table_format(
+        mut self,
+        table_config: &TableConfiguration,
+    ) -> DeltaResult<Self> {
+        self.iceberg_compat = iceberg_compat::enabled(table_config.metadata().configuration());
         let format_options = table_config.metadata().format_options();
         Ok(
             match ContentDefinedChunking::from_format_options(format_options)? {
@@ -310,6 +322,16 @@ impl DeltaWriterProperties {
     pub fn with_layer(mut self, layer: impl WriterPropertiesLayer + 'static) -> Self {
         self.layers.push(Arc::new(layer));
         self
+    }
+
+    /// Whether the data files keep the partition columns, which Iceberg reads from the files.
+    pub(crate) fn keeps_partition_columns(&self) -> bool {
+        self.iceberg_compat.is_some()
+    }
+
+    /// The tags of the add action of a file written with these properties.
+    pub(crate) fn file_tags(&self) -> Option<HashMap<String, Option<String>>> {
+        self.iceberg_compat.map(IcebergCompatVersion::file_tags)
     }
 
     /// The parquet writer properties set, if any.

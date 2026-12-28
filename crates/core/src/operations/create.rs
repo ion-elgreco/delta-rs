@@ -13,7 +13,7 @@ use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::column_mapping::{
     COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping, drop_column_mapping_metadata,
 };
-use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
+use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference, iceberg_compat};
 use crate::kernel::{Action, DataType, MetadataExt, ProtocolExt as _, StructField, StructType};
 use crate::kernel::{ProtocolInner, new_metadata};
 use crate::logstore::LogStoreRef;
@@ -298,6 +298,14 @@ impl CreateBuilder {
             .filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.to_string())))
             .collect();
 
+        // Iceberg compatibility needs column mapping, so a new table gets it when no mode is
+        // asked for
+        if iceberg_compat::enabled(&configuration).is_some() {
+            configuration
+                .entry(TableProperty::ColumnMappingMode.as_ref().to_string())
+                .or_insert_with(|| "name".to_string());
+        }
+
         let protocol = self
             .actions
             .iter()
@@ -332,6 +340,7 @@ impl CreateBuilder {
                 &schema,
                 replaced_max_column_id,
                 column_mapping_mode,
+                iceberg_compat::enabled(&configuration).is_some(),
             )?;
             configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
             mapped

@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::ColumnMappingMode;
@@ -12,10 +11,8 @@ use futures::future::BoxFuture;
 use crate::DeltaResult;
 use crate::DeltaTable;
 use crate::errors::DeltaTableError;
-use crate::kernel::schema::column_mapping::{
-    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
-};
-use crate::kernel::transaction::CommitProperties;
+use crate::kernel::schema::column_mapping::with_column_mapped_schema;
+use crate::kernel::transaction::{CommitProperties, iceberg_compat};
 use crate::kernel::{
     Action, ColumnMetadataKey, EagerSnapshot, Metadata, MetadataExt as _, MetadataValue,
     ProtocolExt as _, SnapshotMetadataRef, StructField, StructType, resolve_snapshot,
@@ -97,44 +94,49 @@ impl<'a> SchemaTransform<'a> for LogicalNamesAsPhysicalNames {
     }
 }
 
-/// Applies a requested `delta.columnMapping.mode` to the table metadata.
+/// Applies the column mapping that `properties` ask for to `metadata`, which already holds
+/// them.
 ///
-/// An existing table can only change from `none` to `name`. Each field keeps its current name as
-/// the physical name and gets a column id, so the existing data files stay readable. The `id`
-/// mode is rejected because the existing data files hold no Parquet field ids.
-fn apply_column_mapping_mode(
+/// An existing table can only change `delta.columnMapping.mode` from `none` to `name`. Each
+/// field keeps its current name as the physical name and gets a column id, so the existing data
+/// files stay readable. The `id` mode is rejected because the existing data files hold no
+/// Parquet field ids.
+///
+/// A column mapped table that enables Iceberg compatibility gets the ids of its array elements
+/// and map keys and values. The data files that are already in the table stay as they are.
+fn apply_column_mapping(
     table_configuration: &TableConfiguration,
     metadata: Metadata,
-    requested: &str,
+    properties: &HashMap<String, String>,
 ) -> DeltaResult<Metadata> {
-    let requested_mode = requested.parse::<ColumnMappingMode>().map_err(|_| {
-        DeltaTableError::Generic(format!("Invalid delta.columnMapping.mode: {requested}"))
-    })?;
     let current_mode = table_configuration.column_mapping_mode();
+    let mode = match properties.get(TableProperty::ColumnMappingMode.as_ref()) {
+        Some(requested) => requested.parse::<ColumnMappingMode>().map_err(|_| {
+            DeltaTableError::Generic(format!("Invalid delta.columnMapping.mode: {requested}"))
+        })?,
+        None => current_mode,
+    };
+    let table_schema = table_configuration.logical_schema();
 
-    match (current_mode, requested_mode) {
-        _ if current_mode == requested_mode => Ok(metadata),
+    let schema = match (current_mode, mode) {
         (ColumnMappingMode::None, ColumnMappingMode::Name) => {
-            let table_schema = table_configuration.logical_schema();
-            let schema = LogicalNamesAsPhysicalNames.transform_struct(table_schema.as_ref());
-
-            let (schema, max_id) = assign_missing_column_mapping(
-                &schema,
-                table_configuration
-                    .table_properties()
-                    .column_mapping_max_column_id,
-                requested_mode,
-            )?;
-
-            Ok(metadata
-                .with_schema(Arc::new(schema))?
-                .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?)
+            LogicalNamesAsPhysicalNames.transform_struct(table_schema.as_ref())
         }
-        _ => Err(DeltaTableError::Generic(format!(
-            "Changing delta.columnMapping.mode from {current_mode:?} to {requested_mode:?} is not \
-             supported. An existing table can only change from None to Name."
-        ))),
-    }
+        _ if current_mode != mode => {
+            return Err(DeltaTableError::Generic(format!(
+                "Changing delta.columnMapping.mode from {current_mode:?} to {mode:?} is not \
+                 supported. An existing table can only change from None to Name."
+            )));
+        }
+        // Without column mapping the commit is rejected, Iceberg compatibility needs it
+        _ if mode != ColumnMappingMode::None && iceberg_compat::enabled(properties).is_some() => {
+            Cow::Borrowed(table_schema.as_ref())
+        }
+        _ => return Ok(metadata),
+    };
+
+    let nested_ids = iceberg_compat::enabled(metadata.configuration()).is_some();
+    with_column_mapped_schema(metadata, &schema, mode, nested_ids)
 }
 
 fn plan_set_table_properties_actions(
@@ -152,9 +154,7 @@ fn plan_set_table_properties_actions(
         metadata = metadata.add_config_key(key.clone(), value.to_string())?;
     }
 
-    if let Some(mode) = properties.get(TableProperty::ColumnMappingMode.as_ref()) {
-        metadata = apply_column_mapping_mode(snapshot.table_configuration, metadata, mode)?;
-    }
+    metadata = apply_column_mapping(snapshot.table_configuration, metadata, &properties)?;
 
     let final_protocol = new_protocol.move_table_properties_into_features(metadata.configuration());
 

@@ -37,6 +37,7 @@ use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
 use crate::kernel::schema::column_mapping::{
     COLUMN_MAPPING_MAX_COLUMN_ID, ColumnMappingReuse, assign_column_mapping,
 };
+use crate::kernel::transaction::iceberg_compat;
 use crate::kernel::{
     Action, ActiveAddOptions, Add, AddStatsPolicy, DataCheck as _, DeletionVectorDescriptor,
     EagerSnapshot, Metadata, MetadataExt as _, Protocol, ProtocolExt as _, Remove, Snapshot,
@@ -76,6 +77,7 @@ impl SchemaDelta {
                     .column_mapping_max_column_id,
                 column_mapping_mode,
                 reuse,
+                iceberg_compat::enabled(snapshot.metadata().configuration()).is_some(),
             )?;
             (schema, Some(max_column_id))
         };

@@ -28,7 +28,8 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions,
 };
 use delta_kernel::schema::{
-    DataType as KernelDataType, SchemaRef as KernelSchemaRef, StructField, StructType,
+    ColumnMetadataKey, DataType as KernelDataType, MetadataValue, SchemaRef as KernelSchemaRef,
+    StructField, StructType,
 };
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::ColumnMappingMode;
@@ -336,6 +337,29 @@ fn metadata_without_field_id(field: &Field) -> HashMap<String, String> {
         .collect()
 }
 
+/// The field ids of the array elements and the map keys and values below one table field, from
+/// its `delta.columnMapping.nested.ids`. Each id is stored under a path that starts at the
+/// physical name of the field, such as `col-1.element` or `col-2.value.key`. Tables with
+/// Iceberg compatibility carry them.
+#[derive(Clone, Copy)]
+struct NestedIds<'a>(Option<&'a serde_json::Map<String, serde_json::Value>>);
+
+impl<'a> NestedIds<'a> {
+    fn of(field: &'a StructField) -> Self {
+        match field
+            .metadata()
+            .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
+        {
+            Some(MetadataValue::Other(serde_json::Value::Object(ids))) => Self(Some(ids)),
+            _ => Self(None),
+        }
+    }
+
+    fn get(&self, path: &str) -> Option<i64> {
+        self.0?.get(path)?.as_i64()
+    }
+}
+
 /// Build the physical Arrow field for a single logical field: rename to the physical name,
 /// attach the table-owned `field_id` metadata, and recurse into nested types — all while
 /// preserving the input Arrow data type.
@@ -345,23 +369,29 @@ fn physical_field(field: &Field, kernel_field: &StructField, mode: ColumnMapping
     if let Some(id) = kernel_field.column_mapping_id() {
         metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
     }
-    let data_type = physical_data_type(field.data_type(), kernel_field.data_type(), mode);
-    Field::new(
-        kernel_field.physical_name(mode),
-        data_type,
-        field.is_nullable(),
-    )
-    .with_metadata(metadata)
+    let physical_name = kernel_field.physical_name(mode);
+    let data_type = physical_data_type(
+        field.data_type(),
+        kernel_field.data_type(),
+        mode,
+        NestedIds::of(kernel_field),
+        physical_name,
+    );
+    Field::new(physical_name, data_type, field.is_nullable()).with_metadata(metadata)
 }
 
 /// Recurse through nested Arrow types, renaming reachable struct fields to their physical names.
 /// Names come from `kernel_type`, but the representation stays `arrow_type`'s: converting the
 /// kernel type to Arrow (`make_physical().try_into_arrow()`) would canonicalize away the batch's
 /// View/Large types and force a copy.
+///
+/// `path` is the path of this type in `nested_ids`, the ids of the nearest table field above it.
 fn physical_data_type(
     arrow_type: &DataType,
     kernel_type: &KernelDataType,
     mode: ColumnMappingMode,
+    nested_ids: NestedIds<'_>,
+    path: &str,
 ) -> DataType {
     match kernel_type {
         KernelDataType::Struct(kernel_struct) => {
@@ -371,22 +401,22 @@ fn physical_data_type(
             DataType::Struct(physical_fields(arrow_fields, kernel_struct, mode).into())
         }
         KernelDataType::Array(kernel_array) => {
-            let element_kernel = kernel_array.element_type();
+            let rebuild = |element: &Arc<Field>| {
+                rebuild_element(
+                    element,
+                    kernel_array.element_type(),
+                    mode,
+                    nested_ids,
+                    &format!("{path}.element"),
+                )
+            };
             match arrow_type {
-                DataType::List(element) => {
-                    DataType::List(rebuild_element(element, element_kernel, mode))
-                }
-                DataType::LargeList(element) => {
-                    DataType::LargeList(rebuild_element(element, element_kernel, mode))
-                }
-                DataType::ListView(element) => {
-                    DataType::ListView(rebuild_element(element, element_kernel, mode))
-                }
-                DataType::LargeListView(element) => {
-                    DataType::LargeListView(rebuild_element(element, element_kernel, mode))
-                }
+                DataType::List(element) => DataType::List(rebuild(element)),
+                DataType::LargeList(element) => DataType::LargeList(rebuild(element)),
+                DataType::ListView(element) => DataType::ListView(rebuild(element)),
+                DataType::LargeListView(element) => DataType::LargeListView(rebuild(element)),
                 DataType::FixedSizeList(element, len) => {
-                    DataType::FixedSizeList(rebuild_element(element, element_kernel, mode), *len)
+                    DataType::FixedSizeList(rebuild(element), *len)
                 }
                 _ => arrow_type.clone(),
             }
@@ -400,27 +430,22 @@ fn physical_data_type(
             };
             // Map entries are a struct of [key, value]; recurse into both by position,
             // keeping the synthetic "key"/"value"/"entries" names as-is.
-            let mut new_fields: Vec<Field> = entry_fields
+            let new_fields: Vec<Arc<Field>> = entry_fields
                 .iter()
-                .map(|f| {
-                    Field::new(f.name(), f.data_type().clone(), f.is_nullable())
-                        .with_metadata(metadata_without_field_id(f))
+                .zip([
+                    (kernel_map.key_type(), "key"),
+                    (kernel_map.value_type(), "value"),
+                ])
+                .map(|(field, (kernel_type, slot))| {
+                    rebuild_element(
+                        field,
+                        kernel_type,
+                        mode,
+                        nested_ids,
+                        &format!("{path}.{slot}"),
+                    )
                 })
                 .collect();
-            if let Some(key) = new_fields.get_mut(0) {
-                *key = key.clone().with_data_type(physical_data_type(
-                    key.data_type(),
-                    kernel_map.key_type(),
-                    mode,
-                ));
-            }
-            if let Some(value) = new_fields.get_mut(1) {
-                *value = value.clone().with_data_type(physical_data_type(
-                    value.data_type(),
-                    kernel_map.value_type(),
-                    mode,
-                ));
-            }
             let new_entries = Field::new(
                 entries.name(),
                 DataType::Struct(new_fields.into()),
@@ -435,18 +460,22 @@ fn physical_data_type(
     }
 }
 
-/// Rebuild a list/array element field, preserving its name and nullability while recursing
-/// into its (possibly nested) value type.
+/// Rebuild an array element, map key or map value field, preserving its name and nullability
+/// while recursing into its (possibly nested) value type. The field gets the id that
+/// `nested_ids` holds for `path`, if any.
 fn rebuild_element(
     element: &Arc<Field>,
     element_kernel: &KernelDataType,
     mode: ColumnMappingMode,
+    nested_ids: NestedIds<'_>,
+    path: &str,
 ) -> Arc<Field> {
-    let data_type = physical_data_type(element.data_type(), element_kernel, mode);
-    Arc::new(
-        Field::new(element.name(), data_type, element.is_nullable())
-            .with_metadata(metadata_without_field_id(element)),
-    )
+    let data_type = physical_data_type(element.data_type(), element_kernel, mode, nested_ids, path);
+    let mut metadata = metadata_without_field_id(element);
+    if let Some(id) = nested_ids.get(path) {
+        metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+    }
+    Arc::new(Field::new(element.name(), data_type, element.is_nullable()).with_metadata(metadata))
 }
 
 /// Reinterpret `array` under `target` data type, reusing all buffers and offsets and only
@@ -595,6 +624,67 @@ mod tests {
     /// A stale, wrong field id as it might arrive on an input batch (e.g. read from another file).
     fn stale_field_id() -> HashMap<String, String> {
         HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "999".to_string())])
+    }
+
+    /// The ids in `delta.columnMapping.nested.ids` land on the array element and on the map key
+    /// and value, also when the array sits inside the map. Without that annotation these fields
+    /// carry no id.
+    #[test]
+    fn nested_ids_become_field_ids() {
+        use delta_kernel::schema::MapType;
+
+        let array = KernelDataType::Array(Box::new(ArrayType::new(KernelDataType::STRING, true)));
+        let map = KernelDataType::Map(Box::new(MapType::new(
+            KernelDataType::STRING,
+            array.clone(),
+            true,
+        )));
+        let mut attrs = column_mapping_test_field_with_type("attrs", "col-attrs", 1, map);
+        attrs.metadata.insert(
+            ColumnMetadataKey::ColumnMappingNestedIds.as_ref().into(),
+            MetadataValue::Other(serde_json::json!({
+                "col-attrs.key": 2,
+                "col-attrs.value": 3,
+                "col-attrs.value.element": 4,
+            })),
+        );
+        let plain = column_mapping_test_field_with_type("plain", "col-plain", 5, array);
+        let logical = StructType::try_new([attrs, plain]).unwrap();
+
+        let element = Arc::new(Field::new("item", DataType::Utf8, true));
+        let list = DataType::List(element);
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", list.clone(), true),
+            ])),
+            false,
+        );
+        let input = Fields::from(vec![
+            Field::new("attrs", DataType::Map(Arc::new(entries), false), true),
+            Field::new("plain", list, true),
+        ]);
+
+        let physical = physical_fields(&input, &logical, ColumnMappingMode::Name);
+
+        let DataType::Map(entries, _) = physical[0].data_type() else {
+            panic!("expected a map, got {:?}", physical[0].data_type());
+        };
+        let DataType::Struct(key_value) = entries.data_type() else {
+            panic!("expected a struct, got {:?}", entries.data_type());
+        };
+        assert_eq!(field_id(&key_value[0]), Some("2"));
+        assert_eq!(field_id(&key_value[1]), Some("3"));
+        let DataType::List(element) = key_value[1].data_type() else {
+            panic!("expected a list, got {:?}", key_value[1].data_type());
+        };
+        assert_eq!(field_id(element), Some("4"));
+
+        let DataType::List(element) = physical[1].data_type() else {
+            panic!("expected a list, got {:?}", physical[1].data_type());
+        };
+        assert_eq!(field_id(element), None);
     }
 
     /// Exercises the full nested rewrite: top-level + nested struct + struct-inside-list renames,

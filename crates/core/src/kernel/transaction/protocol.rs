@@ -350,6 +350,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
         writer_features.insert(TableFeature::CheckConstraints);
         writer_features.insert(TableFeature::GeneratedColumns);
         writer_features.insert(TableFeature::ColumnMapping);
+        // Needs column mapping. The requirements are checked on every commit.
+        writer_features.insert(TableFeature::IcebergCompatV2);
     }
     writer_features.insert(TableFeature::DeletionVectors);
     writer_features.insert(TableFeature::CatalogManaged);

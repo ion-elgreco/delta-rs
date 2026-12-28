@@ -381,6 +381,7 @@ impl PartitionWriter {
                     &metadata,
                     self.config.writer_properties.stats().num_indexed_cols,
                     &self.config.writer_properties.stats().stats_columns,
+                    self.config.writer_properties.file_tags(),
                 )
                 .map_err(|err| WriteError::CreateAdd {
                     source: Box::new(err),

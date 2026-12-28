@@ -34,6 +34,7 @@ pub(crate) fn create_add(
     file_metadata: &ParquetMetaData,
     num_indexed_cols: DataSkippingNumIndexedCols,
     stats_columns: &Option<Vec<impl AsRef<str>>>,
+    tags: Option<HashMap<String, Option<String>>>,
 ) -> Result<Add, DeltaTableError> {
     let stats = stats_from_file_metadata(
         partition_values,
@@ -67,7 +68,7 @@ pub(crate) fn create_add(
         modification_time,
         data_change: true,
         stats: Some(stats_string),
-        tags: None,
+        tags,
         deletion_vector: None,
         base_row_id: None,
         default_row_commit_version: None,
